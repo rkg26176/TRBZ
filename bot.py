@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Combined TRBZ Referral Automation + Firebase SMS Utility Telegram Bot
-with Private-Chat-Only guard and Smart Force-Subscribe verification.
+with Private-Chat-Only guard, Smart Force-Subscribe verification,
+Admin /admin bypass, and direct Support bot link.
 """
 from __future__ import annotations
 
@@ -31,8 +32,19 @@ from telegram.ext import (
 )
 
 # ─── BOT & ADMIN CONFIG ───
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9040972610:AAHt6VoLyEgSMa1oY6BZl-AkPI7PCY-H4EE")
-ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "8053042225"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8651783032:AAEgcIebzZYUKlTIgTCNCk5NM8aUqF4r6UY")
+SUPPORT_URL = "https://t.me/gbx_support_bot"
+
+
+def _parse_admin_id() -> int:
+    raw = (os.getenv("ADMIN_CHAT_ID") or "8053042225").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 8053042225
+
+
+ADMIN_CHAT_ID = _parse_admin_id()
 STATE_FILE = Path(__file__).with_name("bot_state.json")
 ACCOUNTS_LOG = Path(__file__).with_name("trbz_accounts.jsonl")
 
@@ -790,6 +802,8 @@ async def ensure_force_sub(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user = update.effective_user
     if not user:
         return False
+    if is_admin(user.id):
+        return True
 
     missing = await get_missing_channels(context.bot, user.id)
     if not missing:
@@ -815,7 +829,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🚀 Automated Sign-Up (Bulk)", callback_data="menu_bulk")],
         [InlineKeyboardButton("✋ Manual (TRBZ Only)", callback_data="menu_manual")],
-        [InlineKeyboardButton("💬 Support", callback_data="menu_support")],
+        [InlineKeyboardButton("💬 Support", url=SUPPORT_URL)],
     ])
 
 
@@ -843,10 +857,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private_update(update):
         return
-    if not await ensure_force_sub(update, context):
-        return
     user = update.effective_user
     if not user or not is_admin(user.id):
+        if not await ensure_force_sub(update, context):
+            return
         await update.message.reply_text("Ye command sirf Admin ke liye hai.")
         return
     proxies = await proxy_pool.list_proxies()
@@ -895,13 +909,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data == "menu_manual":
         context.user_data["awaiting"] = "manual_ref"
         await query.edit_message_text("Manual Mode (Firebase nahi):\nApna TRBZ Referral Code bhejein.")
-        return
-
-    if data == "menu_support":
-        await query.edit_message_text(
-            f"Support:\nAdmin Chat ID: `{ADMIN_CHAT_ID}`\nKisi bhi problem ke liye `/start` ya `/admin` use karein.",
-            reply_markup=main_menu_kb(),
-        )
         return
 
     if data.startswith("admin_"):
