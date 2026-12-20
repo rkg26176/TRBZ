@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Combined TRBZ Referral Automation + Firebase SMS Utility Telegram Bot
 with Private-Chat-Only guard, Smart Force-Subscribe verification,
-Admin /admin bypass, and direct Support bot link.
+Admin /admin bypass, direct Support bot link, hidden proxy in OTP prompts,
+and persistent per-user referral code for Automated Bulk mode.
 """
 from __future__ import annotations
 
@@ -220,6 +221,8 @@ class StickyProxyPool:
 
 
 proxy_pool = StickyProxyPool()
+USER_REF_CODES: Dict[str, str] = {}
+_STATE_LOCK = asyncio.Lock()
 
 
 def load_persisted_state() -> None:
@@ -230,12 +233,43 @@ def load_persisted_state() -> None:
         proxies = data.get("proxies")
         if isinstance(proxies, list):
             proxy_pool.replace_proxies_sync([str(x) for x in proxies])
+        refs = data.get("user_refs")
+        if isinstance(refs, dict):
+            USER_REF_CODES.clear()
+            for k, v in refs.items():
+                code = str(v or "").strip().upper()
+                if code:
+                    USER_REF_CODES[str(k)] = code
     except Exception:
         pass
 
 
-def save_persisted_state(proxies: List[str]) -> None:
-    STATE_FILE.write_text(json.dumps({"proxies": proxies}, indent=2), encoding="utf-8")
+async def save_persisted_state(proxies: Optional[List[str]] = None) -> None:
+    async with _STATE_LOCK:
+        current_proxies = proxies if proxies is not None else await proxy_pool.list_proxies()
+        payload = {
+            "proxies": current_proxies,
+            "user_refs": dict(USER_REF_CODES),
+        }
+        STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+async def set_user_ref_code(user_id: int, code: str) -> str:
+    cleaned = re.sub(r"\s+", "", code or "").upper()
+    if not cleaned:
+        return ""
+    async with _STATE_LOCK:
+        USER_REF_CODES[str(user_id)] = cleaned
+        payload = {
+            "proxies": await proxy_pool.list_proxies(),
+            "user_refs": dict(USER_REF_CODES),
+        }
+        STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return cleaned
+
+
+def get_user_ref_code(user_id: int) -> str:
+    return USER_REF_CODES.get(str(user_id), "")
 
 
 # ─── FIREBASE UTILITY FUNCTIONS ───
@@ -833,6 +867,17 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     ])
 
 
+def bulk_menu_kb(saved_ref: str) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if saved_ref:
+        rows.append([InlineKeyboardButton(f"▶️ Run Bulk ({saved_ref})", callback_data="bulk_run_saved")])
+        rows.append([InlineKeyboardButton("🔁 Change Referral Code", callback_data="bulk_set_ref")])
+    else:
+        rows.append([InlineKeyboardButton("➕ Set Referral Code", callback_data="bulk_set_ref")])
+    rows.append([InlineKeyboardButton("⬅️ Back to Main Menu", callback_data="menu_main")])
+    return InlineKeyboardMarkup(rows)
+
+
 def admin_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🌐 Add / Replace Proxies", callback_data="admin_proxy_add")],
@@ -898,11 +943,38 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == "menu_bulk":
+        context.user_data.pop("awaiting", None)
+        saved_ref = get_user_ref_code(user.id) if user else ""
+        if saved_ref:
+            await query.edit_message_text(
+                f"Automated Bulk Mode:\nActive Referral Code: `{saved_ref}`\n"
+                "Jab tak aap change nahi karenge, yahi code use hoga.",
+                reply_markup=bulk_menu_kb(saved_ref),
+                parse_mode="Markdown",
+            )
+        else:
+            context.user_data["awaiting"] = "bulk_set_ref"
+            await query.edit_message_text(
+                "Automated Bulk Mode:\nPehle apna **Referral Code** bhejein (ye save ho jayega jab tak aap change na karein):",
+                parse_mode="Markdown",
+            )
+        return
+
+    if data == "bulk_set_ref":
+        context.user_data["awaiting"] = "bulk_set_ref"
+        await query.edit_message_text("Naya Referral Code bhejein:")
+        return
+
+    if data == "bulk_run_saved":
+        saved_ref = get_user_ref_code(user.id) if user else ""
+        if not saved_ref:
+            context.user_data["awaiting"] = "bulk_set_ref"
+            await query.edit_message_text("Pehle Referral Code bhejein:")
+            return
         context.user_data["awaiting"] = "bulk_input"
         await query.edit_message_text(
-            "Automated Bulk Mode:\n"
-            "Bhejein: `<REF_CODE> <FIREBASE_URL_OR_SREF_LINK>`\n"
-            "Example: `SAMA9DD https://example-default-rtdb.firebaseio.com/`"
+            f"Referral Code: `{saved_ref}`\nAb Firebase URL ya sref link bhejein:",
+            parse_mode="Markdown",
         )
         return
 
@@ -927,7 +999,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.edit_message_text(f"Proxies ({len(proxies)}):\n{body}", reply_markup=admin_menu_kb())
         elif data == "admin_proxy_clear":
             await proxy_pool.clear()
-            save_persisted_state([])
+            await save_persisted_state([])
             await query.edit_message_text("Saari proxies clear ho gayi (direct mode).", reply_markup=admin_menu_kb())
 
 
@@ -949,7 +1021,8 @@ async def run_bulk_job(
 
         await context.bot.send_message(
             chat_id,
-            f"Found {len(devices)} online device(s). Sticky proxy: `{px or 'direct'}`",
+            f"Found {len(devices)} online device(s). Processing with referral `{ref_code}`...",
+            parse_mode="Markdown",
         )
         ok_count = 0
         for dev in devices:
@@ -1013,7 +1086,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         count = await proxy_pool.set_proxies(text.splitlines())
         proxies = await proxy_pool.list_proxies()
-        save_persisted_state(proxies)
+        await save_persisted_state(proxies)
         context.user_data.pop("awaiting", None)
         await update.message.reply_text(
             f"Saved {count} rotating proxies. Sticky per-session routing active.",
@@ -1021,14 +1094,36 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    if awaiting == "bulk_input":
-        parts = text.split(None, 1)
-        if len(parts) < 2:
-            await update.message.reply_text("Format: `<REF_CODE> <FIREBASE_URL_OR_SREF_LINK>`")
+    if awaiting == "bulk_set_ref":
+        if not user:
             return
-        ref_code, fb_raw = parts[0].strip().upper(), parts[1].strip()
+        saved_ref = await set_user_ref_code(user.id, text)
+        if not saved_ref:
+            await update.message.reply_text("Valid Referral Code bhejein:")
+            return
+        context.user_data["awaiting"] = "bulk_input"
+        await update.message.reply_text(
+            f"Referral code `{saved_ref}` save ho gaya.\nAb Firebase URL ya sref link bhejein:",
+            parse_mode="Markdown",
+        )
+        return
+
+    if awaiting == "bulk_input":
+        if not user:
+            return
+        saved_ref = get_user_ref_code(user.id)
+        parts = text.split(None, 1)
+        if saved_ref:
+            ref_code, fb_raw = saved_ref, text
+        else:
+            if len(parts) < 2:
+                await update.message.reply_text("Pehle Referral Code bhejein:")
+                context.user_data["awaiting"] = "bulk_set_ref"
+                return
+            ref_code = await set_user_ref_code(user.id, parts[0])
+            fb_raw = parts[1].strip()
         context.user_data.pop("awaiting", None)
-        await update.message.reply_text(f"Bulk job started for `{ref_code}`...")
+        await update.message.reply_text(f"Bulk job started with referral `{ref_code}`...", parse_mode="Markdown")
         asyncio.create_task(run_bulk_job(chat_id, ref_code, fb_raw, context))
         return
 
@@ -1056,7 +1151,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         MANUAL_SESSIONS[session_id] = ManualSession(session_id=session_id, ref_code=ref_code, phone=phone, proxy=px, sess=sess)
         context.user_data["manual_session_id"] = session_id
         context.user_data["awaiting"] = "manual_otp"
-        await update.message.reply_text(f"OTP sent to +91{phone} (proxy: `{px or 'direct'}`). OTP bhejein:")
+        await update.message.reply_text(f"OTP sent to +91{phone}. OTP bhejein:")
         return
 
     if awaiting == "manual_otp":
