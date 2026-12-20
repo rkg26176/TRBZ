@@ -31,7 +31,7 @@ from telegram.ext import (
 )
 
 # ─── BOT & ADMIN CONFIG ───
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8651783032:AAEgcIebzZYUKlTIgTCNCk5NM8aUqF4r6UY")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9040972610:AAHt6VoLyEgSMa1oY6BZl-AkPI7PCY-H4EE")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "8053042225"))
 STATE_FILE = Path(__file__).with_name("bot_state.json")
 ACCOUNTS_LOG = Path(__file__).with_name("trbz_accounts.jsonl")
