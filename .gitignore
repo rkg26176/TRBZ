@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.env
+bot_state.json
+trbz_accounts.jsonl
