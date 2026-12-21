@@ -3,7 +3,8 @@
 with Private-Chat-Only guard, Smart Force-Subscribe verification,
 Admin /admin bypass, direct Support bot link, hidden proxy in OTP prompts,
 persistent per-user referral code, file/text FB extraction + Start button,
-parallel bulk runner with A-to-Z summary, and Admin Download FB (.txt).
+parallel bulk runner with A-to-Z summary, Admin Download FB (.txt),
+safe edit_message_text + error handler, and Admin Broadcast (all media).
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 import requests
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -226,6 +227,7 @@ class StickyProxyPool:
 proxy_pool = StickyProxyPool()
 USER_REF_CODES: Dict[str, str] = {}
 VALID_USER_FB_PANELS: List[str] = []
+KNOWN_USERS: List[int] = []
 PENDING_BULK_JOBS: Dict[str, Dict[str, Any]] = {}
 _STATE_LOCK = asyncio.Lock()
 
@@ -252,6 +254,16 @@ def load_persisted_state() -> None:
                 s = str(p or "").strip()
                 if s and s not in VALID_USER_FB_PANELS:
                     VALID_USER_FB_PANELS.append(s)
+        users = data.get("known_users")
+        if isinstance(users, list):
+            KNOWN_USERS.clear()
+            for u in users:
+                try:
+                    uid = int(u)
+                    if uid not in KNOWN_USERS:
+                        KNOWN_USERS.append(uid)
+                except (ValueError, TypeError):
+                    pass
     except Exception:
         pass
 
@@ -262,6 +274,7 @@ async def _write_state_unlocked(proxies: Optional[List[str]] = None) -> None:
         "proxies": current_proxies,
         "user_refs": dict(USER_REF_CODES),
         "valid_user_fb_panels": list(VALID_USER_FB_PANELS),
+        "known_users": list(KNOWN_USERS),
     }
     STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -269,6 +282,13 @@ async def _write_state_unlocked(proxies: Optional[List[str]] = None) -> None:
 async def save_persisted_state(proxies: Optional[List[str]] = None) -> None:
     async with _STATE_LOCK:
         await _write_state_unlocked(proxies)
+
+
+async def register_known_user(user_id: int) -> None:
+    async with _STATE_LOCK:
+        if user_id not in KNOWN_USERS:
+            KNOWN_USERS.append(user_id)
+            await _write_state_unlocked()
 
 
 async def set_user_ref_code(user_id: int, code: str) -> str:
@@ -291,6 +311,33 @@ async def record_valid_user_fb_panel(fb_url: str) -> None:
         if normalized not in VALID_USER_FB_PANELS:
             VALID_USER_FB_PANELS.append(normalized)
             await _write_state_unlocked()
+
+
+# ─── SAFE TELEGRAM MESSAGE HELPERS ───
+async def safe_edit_message(
+    query: Any,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[str] = None,
+) -> None:
+    try:
+        await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+    except BadRequest as exc:
+        if "Message is not modified" in str(exc):
+            return
+        try:
+            await query.message.reply_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except TelegramError:
+            pass
+    except TelegramError:
+        pass
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, BadRequest) and "Message is not modified" in str(err):
+        return
+    print(f"[ERROR] Unhandled exception: {err!r}")
 
 
 # ─── FIREBASE UTILITY FUNCTIONS ───
@@ -484,7 +531,6 @@ async def _http_get_json(url: str, timeout: int = 15, proxy: Optional[str] = Non
 
 
 async def fetch_clients(fb_url: str, online_only: bool = ONLY_ONLINE, proxy: Optional[str] = None) -> Tuple[bool, List[Dict[str, Any]]]:
-    """Returns (panel_active, devices_list). panel_active is False if FB is unreachable/deactivated."""
     base = normalize_fb_url(fb_url).rstrip("/")
     status, data = await _http_get_json(f"{base}/clients.json", timeout=15, proxy=proxy)
     if status != 200 or not isinstance(data, dict):
@@ -871,10 +917,7 @@ async def ensure_force_sub(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
     kb = force_sub_kb(missing)
     if update.callback_query:
-        try:
-            await update.callback_query.edit_message_text(text, reply_markup=kb, parse_mode="Markdown")
-        except TelegramError:
-            await update.callback_query.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+        await safe_edit_message(update.callback_query, text, reply_markup=kb, parse_mode="Markdown")
     elif update.message:
         await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
     return False
@@ -910,6 +953,7 @@ def bulk_start_kb(job_id: str) -> InlineKeyboardMarkup:
 
 def admin_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📣 Broadcast", callback_data="admin_broadcast")],
         [InlineKeyboardButton("🌐 Add / Replace Proxies", callback_data="admin_proxy_add")],
         [InlineKeyboardButton("📥 Download FB (.txt)", callback_data="admin_download_fb")],
         [InlineKeyboardButton("📄 View Proxies", callback_data="admin_proxy_list")],
@@ -921,6 +965,9 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private_update(update):
         return
+    user = update.effective_user
+    if user:
+        await register_known_user(user.id)
     if not await ensure_force_sub(update, context):
         return
     context.user_data.clear()
@@ -934,6 +981,8 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private_update(update):
         return
     user = update.effective_user
+    if user:
+        await register_known_user(user.id)
     if not user or not is_admin(user.id):
         if not await ensure_force_sub(update, context):
             return
@@ -942,7 +991,32 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     proxies = await proxy_pool.list_proxies()
     context.user_data.pop("awaiting", None)
     await update.message.reply_text(
-        f"Admin Panel\nActive rotating proxies: {len(proxies)}\nSaved valid user FB panels: {len(VALID_USER_FB_PANELS)}",
+        f"Admin Panel\nActive rotating proxies: {len(proxies)}\nSaved valid user FB panels: {len(VALID_USER_FB_PANELS)}\nKnown users: {len(KNOWN_USERS)}",
+        reply_markup=admin_menu_kb(),
+    )
+
+
+async def run_broadcast(source_chat_id: int, source_message_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
+    targets = [uid for uid in KNOWN_USERS if uid != ADMIN_CHAT_ID]
+    if not targets:
+        await context.bot.send_message(source_chat_id, "Broadcast ke liye koi user list me nahi hai.", reply_markup=admin_menu_kb())
+        return
+    sent_ok = 0
+    sent_fail = 0
+    for uid in targets:
+        try:
+            await context.bot.copy_message(
+                chat_id=uid,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id,
+            )
+            sent_ok += 1
+            await asyncio.sleep(0.05)
+        except TelegramError:
+            sent_fail += 1
+    await context.bot.send_message(
+        source_chat_id,
+        f"📣 Broadcast complete: {sent_ok} delivered, {sent_fail} failed.",
         reply_markup=admin_menu_kb(),
     )
 
@@ -954,12 +1028,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await query.answer()
     data = query.data or ""
     user = query.from_user
+    if user:
+        await register_known_user(user.id)
 
     if data == "verify_force_sub":
         if not await ensure_force_sub(update, context):
             return
         context.user_data.clear()
-        await query.edit_message_text("✅ Verification complete! Main Menu:", reply_markup=main_menu_kb())
+        await safe_edit_message(query, "✅ Verification complete! Main Menu:", reply_markup=main_menu_kb())
         return
 
     if not await ensure_force_sub(update, context):
@@ -967,14 +1043,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "menu_main":
         context.user_data.clear()
-        await query.edit_message_text("Main Menu:", reply_markup=main_menu_kb())
+        await safe_edit_message(query, "Main Menu:", reply_markup=main_menu_kb())
         return
 
     if data == "menu_bulk":
         context.user_data.pop("awaiting", None)
         saved_ref = get_user_ref_code(user.id) if user else ""
         if saved_ref:
-            await query.edit_message_text(
+            await safe_edit_message(
+                query,
                 f"Automated Bulk Mode:\nActive Referral Code: `{saved_ref}`\n"
                 "Jab tak aap change nahi karenge, yahi code use hoga.",
                 reply_markup=bulk_menu_kb(saved_ref),
@@ -982,7 +1059,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
         else:
             context.user_data["awaiting"] = "bulk_set_ref"
-            await query.edit_message_text(
+            await safe_edit_message(
+                query,
                 "Automated Bulk Mode:\nPehle apna **Referral Code** bhejein:",
                 parse_mode="Markdown",
             )
@@ -990,17 +1068,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "bulk_set_ref":
         context.user_data["awaiting"] = "bulk_set_ref"
-        await query.edit_message_text("Naya Referral Code bhejein:")
+        await safe_edit_message(query, "Naya Referral Code bhejein:")
         return
 
     if data == "bulk_run_saved":
         saved_ref = get_user_ref_code(user.id) if user else ""
         if not saved_ref:
             context.user_data["awaiting"] = "bulk_set_ref"
-            await query.edit_message_text("Pehle Referral Code bhejein:")
+            await safe_edit_message(query, "Pehle Referral Code bhejein:")
             return
         context.user_data["awaiting"] = "bulk_collect_fb"
-        await query.edit_message_text(
+        await safe_edit_message(
+            query,
             f"Referral Code: `{saved_ref}`\n"
             "Ab Firebase links/sref text bhejein ya koi bhi file (`.txt`, `.json`, etc.) upload karein:",
             parse_mode="Markdown",
@@ -1011,9 +1090,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         job_id = data.split(":", 1)[1]
         job = PENDING_BULK_JOBS.pop(job_id, None)
         if not job:
-            await query.edit_message_text("Job expired ya already start ho chuki hai.", reply_markup=main_menu_kb())
+            await safe_edit_message(query, "Job expired ya already start ho chuki hai.", reply_markup=main_menu_kb())
             return
-        await query.edit_message_text(
+        await safe_edit_message(
+            query,
             f"🚀 Parallel bulk started for `{job['ref_code']}` ({len(job['panels'])} panels)...",
             parse_mode="Markdown",
         )
@@ -1030,21 +1110,29 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "menu_manual":
         context.user_data["awaiting"] = "manual_ref"
-        await query.edit_message_text("Manual Mode (Firebase nahi):\nApna TRBZ Referral Code bhejein.")
+        await safe_edit_message(query, "Manual Mode (Firebase nahi):\nApna TRBZ Referral Code bhejein.")
         return
 
     if data.startswith("admin_"):
         if not user or not is_admin(user.id):
-            await query.edit_message_text("Unauthorized.")
+            await safe_edit_message(query, "Unauthorized.")
             return
-        if data == "admin_proxy_add":
+        if data == "admin_broadcast":
+            context.user_data["awaiting"] = "admin_broadcast_msg"
+            await safe_edit_message(
+                query,
+                "Broadcast Mode:\nJo bhi bhejna hai (text, photo, video, sticker, file, audio) abhi bhejein — sab users ko jayega.",
+            )
+        elif data == "admin_proxy_add":
             context.user_data["awaiting"] = "admin_proxies"
-            await query.edit_message_text(
-                "Saari proxies ek saath bhejein (one per line: `ip:port`, `user:pass@ip:port`, ya `ip:port:user:pass`)."
+            await safe_edit_message(
+                query,
+                "Saari proxies ek saath bhejein (one per line: `ip:port`, `user:pass@ip:port`, ya `ip:port:user:pass`).",
             )
         elif data == "admin_download_fb":
             if not VALID_USER_FB_PANELS:
-                await query.edit_message_text(
+                await safe_edit_message(
+                    query,
                     "Abhi tak koi valid non-admin Firebase panel save nahi hua hai.",
                     reply_markup=admin_menu_kb(),
                 )
@@ -1059,11 +1147,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         elif data == "admin_proxy_list":
             proxies = await proxy_pool.list_proxies()
             body = "\n".join(proxies) if proxies else "Koi proxy set nahi hai (direct mode)."
-            await query.edit_message_text(f"Proxies ({len(proxies)}):\n{body}", reply_markup=admin_menu_kb())
+            await safe_edit_message(query, f"Proxies ({len(proxies)}):\n{body}", reply_markup=admin_menu_kb())
         elif data == "admin_proxy_clear":
             await proxy_pool.clear()
             await save_persisted_state([])
-            await query.edit_message_text("Saari proxies clear ho gayi (direct mode).", reply_markup=admin_menu_kb())
+            await safe_edit_message(query, "Saari proxies clear ho gayi (direct mode).", reply_markup=admin_menu_kb())
 
 
 async def prepare_bulk_job_from_raw(
@@ -1231,34 +1319,42 @@ async def run_bulk_job(
     await context.bot.send_message(chat_id, summary, reply_markup=main_menu_kb(), parse_mode="Markdown")
 
 
-async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_private_update(update):
-        return
-    if not await ensure_force_sub(update, context):
+async def on_any_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_private_update(update) or not update.message:
         return
     user = update.effective_user
-    doc = update.message.document if update.message else None
-    if not user or not doc:
-        return
-    if context.user_data.get("awaiting") != "bulk_collect_fb":
-        await update.message.reply_text("Pehle Main Menu -> Automated Sign-Up (Bulk) chuniye.", reply_markup=main_menu_kb())
-        return
-    tg_file = await doc.get_file()
-    raw_bytes = await tg_file.download_as_bytearray()
-    raw_text = bytes(raw_bytes).decode("utf-8", errors="ignore")
-    await prepare_bulk_job_from_raw(update, context, user.id, raw_text)
-
-
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_private_update(update):
-        return
+    if user:
+        await register_known_user(user.id)
     if not await ensure_force_sub(update, context):
         return
 
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-    text = (update.message.text or "").strip()
     awaiting = context.user_data.get("awaiting")
+    if awaiting == "admin_broadcast_msg":
+        if not user or not is_admin(user.id):
+            await update.message.reply_text("Unauthorized.")
+            return
+        context.user_data.pop("awaiting", None)
+        await update.message.reply_text("📣 Broadcast start ho gaya...")
+        asyncio.create_task(run_broadcast(update.effective_chat.id, update.message.message_id, context))
+        return
+
+    if update.message.document:
+        if awaiting != "bulk_collect_fb":
+            await update.message.reply_text("Pehle Main Menu -> Automated Sign-Up (Bulk) chuniye.", reply_markup=main_menu_kb())
+            return
+        tg_file = await update.message.document.get_file()
+        raw_bytes = await tg_file.download_as_bytearray()
+        raw_text = bytes(raw_bytes).decode("utf-8", errors="ignore")
+        if user:
+            await prepare_bulk_job_from_raw(update, context, user.id, raw_text)
+        return
+
+    if not update.message.text:
+        await update.message.reply_text("Kripya /start dabayein.", reply_markup=main_menu_kb())
+        return
+
+    chat_id = update.effective_chat.id
+    text = update.message.text.strip()
 
     if awaiting == "admin_proxies":
         if not user or not is_admin(user.id):
@@ -1359,11 +1455,11 @@ def main() -> None:
     load_persisted_state()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     private_filter = filters.ChatType.PRIVATE
+    app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", cmd_start, filters=private_filter))
     app.add_handler(CommandHandler("admin", cmd_admin, filters=private_filter))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(private_filter & filters.Document.ALL, on_document))
-    app.add_handler(MessageHandler(private_filter & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(private_filter & ~filters.COMMAND, on_any_private_message))
     app.run_polling(drop_pending_updates=True)
 
 
