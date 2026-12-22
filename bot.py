@@ -230,6 +230,7 @@ VALID_USER_FB_PANELS: List[str] = []
 KNOWN_USERS: List[int] = []
 PENDING_BULK_JOBS: Dict[str, Dict[str, Any]] = {}
 _STATE_LOCK = asyncio.Lock()
+_FORCE_SUB_CACHE: Dict[int, Tuple[float, List[Tuple[str, Dict[str, str]]]]] = {}
 
 
 def load_persisted_state() -> None:
@@ -285,6 +286,8 @@ async def save_persisted_state(proxies: Optional[List[str]] = None) -> None:
 
 
 async def register_known_user(user_id: int) -> None:
+    if user_id in KNOWN_USERS:
+        return
     async with _STATE_LOCK:
         if user_id not in KNOWN_USERS:
             KNOWN_USERS.append(user_id)
@@ -330,7 +333,10 @@ async def safe_edit_message(
         except TelegramError:
             pass
     except TelegramError:
-        pass
+        try:
+            await query.message.reply_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except TelegramError:
+            pass
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -877,17 +883,29 @@ def is_admin(user_id: Optional[int]) -> bool:
 
 
 async def get_missing_channels(bot: Any, user_id: int) -> List[Tuple[str, Dict[str, str]]]:
-    missing: List[Tuple[str, Dict[str, str]]] = []
-    for chat_id_str, info in CHANNELS.items():
+    now = time.time()
+    cached = _FORCE_SUB_CACHE.get(user_id)
+    if cached and (now - cached[0]) < 60.0:
+        return cached[1]
+
+    async def _check_one(chat_id_str: str, info: Dict[str, str]) -> Optional[Tuple[str, Dict[str, str]]]:
         try:
-            member = await bot.get_chat_member(chat_id=int(chat_id_str), user_id=user_id)
+            member = await asyncio.wait_for(
+                bot.get_chat_member(chat_id=int(chat_id_str), user_id=user_id),
+                timeout=4.0,
+            )
             status = getattr(member, "status", "")
             if status in ("left", "kicked", "restricted"):
                 if status == "restricted" and getattr(member, "is_member", False):
-                    continue
-                missing.append((chat_id_str, info))
-        except TelegramError:
-            missing.append((chat_id_str, info))
+                    return None
+                return (chat_id_str, info)
+            return None
+        except (TelegramError, asyncio.TimeoutError, Exception):
+            return (chat_id_str, info)
+
+    results = await asyncio.gather(*(_check_one(k, v) for k, v in CHANNELS.items()))
+    missing = [r for r in results if r is not None]
+    _FORCE_SUB_CACHE[user_id] = (now, missing)
     return missing
 
 
@@ -967,7 +985,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     user = update.effective_user
     if user:
-        await register_known_user(user.id)
+        asyncio.create_task(register_known_user(user.id))
     if not await ensure_force_sub(update, context):
         return
     context.user_data.clear()
@@ -982,7 +1000,7 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     user = update.effective_user
     if user:
-        await register_known_user(user.id)
+        asyncio.create_task(register_known_user(user.id))
     if not user or not is_admin(user.id):
         if not await ensure_force_sub(update, context):
             return
@@ -1025,13 +1043,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not is_private_update(update):
         return
     query = update.callback_query
-    await query.answer()
+    if not query:
+        return
+    try:
+        await query.answer()
+    except TelegramError:
+        pass
+
     data = query.data or ""
     user = query.from_user
     if user:
-        await register_known_user(user.id)
+        asyncio.create_task(register_known_user(user.id))
 
     if data == "verify_force_sub":
+        if user:
+            _FORCE_SUB_CACHE.pop(user.id, None)
         if not await ensure_force_sub(update, context):
             return
         context.user_data.clear()
@@ -1324,7 +1350,7 @@ async def on_any_private_message(update: Update, context: ContextTypes.DEFAULT_T
         return
     user = update.effective_user
     if user:
-        await register_known_user(user.id)
+        asyncio.create_task(register_known_user(user.id))
     if not await ensure_force_sub(update, context):
         return
 
@@ -1453,7 +1479,14 @@ async def post_init(app: Application) -> None:
 
 def main() -> None:
     load_persisted_state()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .read_timeout(30)
+        .connect_timeout(20)
+        .build()
+    )
     private_filter = filters.ChatType.PRIVATE
     app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", cmd_start, filters=private_filter))
